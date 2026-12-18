@@ -3,7 +3,7 @@
 // @name:en         ChatGPT with Date
 // @name:zh-CN      ChatGPT with Date
 // @namespace       https://github.com/jiang-taibai/chatgpt-with-date
-// @version         2.1.2
+// @version         2.1.3
 // @description     显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:zh-CN   显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:en  Tampermonkey plugin for displaying ChatGPT historical and real-time conversation time.
@@ -28,6 +28,8 @@
 
 // 更新日志
 /*
+v2.1.3 - 2026-12-18
+    修复：忽略 conversation_detail_metadata 响应，避免输出缺少消息字段的警告。
 v2.1.2 - 2026-09-26
     修复：适配新版 ChatGPT 历史消息 API，修复时间标签不显示的问题（#14，感谢 @stelonix）
     修复：支持新版消息 DOM 属性，扫描已有消息，并在滚动导致消息重新挂载时恢复时间标签。
@@ -84,6 +86,8 @@ v1.1.0 - 2024-05-02 17:50:04
 */
 // Changelog
 /*
+v2.1.3 - 2026-12-18
+    Fix: Skip conversation metadata before message parsing to avoid false missing-message warnings.
 v2.1.2 - 2026-09-26
     Fix: Support the new ChatGPT history API, restoring missing timestamps (#14, thanks to @stelonix).
     Fix: Support the new message DOM attributes, scan existing messages, and restore timestamps when messages remount during scrolling.
@@ -1325,6 +1329,9 @@ class Heap {
          * @private
          */
         _parseConversationJsonData(obj) {
+            // Conversation metadata has no message history to render.
+            if (obj?.type === 'conversation_detail_metadata') return;
+
             Logger.debug('解析从 API 获取到的消息数据：', obj);
             let messages;
             if (Array.isArray(obj?.messages)) {
