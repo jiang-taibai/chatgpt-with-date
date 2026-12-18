@@ -3,7 +3,7 @@
 // @name:en         ChatGPT with Date
 // @name:zh-CN      ChatGPT with Date
 // @namespace       https://github.com/jiang-taibai/chatgpt-with-date
-// @version         2.1.2
+// @version         2.1.4
 // @description     显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:zh-CN   显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:en  Tampermonkey plugin for displaying ChatGPT historical and real-time conversation time.
@@ -13,7 +13,6 @@
 // @match           *://chatgpt.com/*
 // @match           *://jiang-taibai.github.io/chatgpt-with-date-config-page*
 // @icon            https://cdn.coderjiang.com/project/chatgpt-with-date/logo.svg
-// @grant           GM_xmlhttpRequest
 // @grant           GM_registerMenuCommand
 // @grant           GM_setValue
 // @grant           GM_getValue
@@ -28,6 +27,12 @@
 
 // 更新日志
 /*
+v2.1.4 - 2026-12-18
+    优化：索引消息节点，按需批量渲染并去重，限制时间戳缓存和历史响应大小。
+    修复：历史消息不再显示页面加载时间，实时估计时间与服务器时间分别标记。
+    兼容：缩小 Fetch 监控范围，保留原始 Promise，并移除未使用的 GM_xmlhttpRequest 权限。
+v2.1.3 - 2026-12-18
+    修复：忽略 conversation_detail_metadata 响应，避免输出缺少消息字段的警告。
 v2.1.2 - 2026-09-26
     修复：适配新版 ChatGPT 历史消息 API，修复时间标签不显示的问题（#14，感谢 @stelonix）
     修复：支持新版消息 DOM 属性，扫描已有消息，并在滚动导致消息重新挂载时恢复时间标签。
@@ -84,6 +89,12 @@ v1.1.0 - 2024-05-02 17:50:04
 */
 // Changelog
 /*
+v2.1.4 - 2026-12-18
+    Optimize: Index mounted messages, batch and deduplicate rendering, and bound timestamp caching and history reads.
+    Fix: Wait for authoritative history timestamps and label observed live estimates.
+    Compatibility: Observe only eligible Fetch requests, return the original Promise, and remove the unused GM_xmlhttpRequest grant.
+v2.1.3 - 2026-12-18
+    Fix: Skip conversation metadata before message parsing to avoid false missing-message warnings.
 v2.1.2 - 2026-09-26
     Fix: Support the new ChatGPT history API, restoring missing timestamps (#14, thanks to @stelonix).
     Fix: Support the new message DOM attributes, scan existing messages, and restore timestamps when messages remount during scrolling.
@@ -143,179 +154,6 @@ v1.1.0 - 2024-05-02 17:50:04
     New Feature: Added more templates for time formats.
  */
 
-/**
- * 通用堆（Heap）实现，支持自定义排序函数，并能自动扩容与缩容
- */
-class Heap {
-    /**
-     * 构造函数
-     * @param {function(a: any, b: any): number} comparator 排序比较函数：
-     *    返回值 < 0 表示 a 优先级更高（放在前面）
-     *    返回值 > 0 表示 b 优先级更高
-     *    返回值 = 0 表示 a、b 优先级相同
-     * @param {number} initialCapacity 初始容量（可选，默认为 16）
-     */
-    constructor(comparator = (a, b) => a - b, initialCapacity = 16) {
-        if (typeof comparator !== 'function') {
-            throw new Error('比较函数 comparator 必须是函数');
-        }
-        if (!Number.isInteger(initialCapacity) || initialCapacity <= 0) {
-            throw new Error('初始容量 initialCapacity 必须是大于 0 的整数');
-        }
-        this.comparator = comparator;        // 保存用户提供的比较函数
-        this.capacity = initialCapacity;     // 当前内部数组的容量
-        this.size = 0;                       // 当前堆中元素个数
-        this.data = new Array(this.capacity); // 内部存储堆元素的数组
-    }
-
-    /**
-     * 插入一个元素到堆中
-     * @param {any} element 待插入的元素
-     */
-    push(element) {
-        if (element === undefined || element === null) {
-            return;
-        }
-        // 如果当前元素数量达到容量上限，则扩容为原来的 2 倍
-        if (this.size >= this.capacity) {
-            this._resize(this.capacity * 2);
-        }
-        // 将新元素放到数组尾部，然后上滤（heapifyUp）
-        this.data[this.size] = element;
-        this._heapifyUp(this.size);
-        this.size += 1;
-    }
-
-    /**
-     * 返回堆顶元素（优先级最高），不删除
-     * @returns {any|null} 堆顶元素，若堆为空则返回 null
-     */
-    peek() {
-        return this.size > 0 ? this.data[0] : null;
-    }
-
-    /**
-     * 弹出并返回堆顶元素，同时恢复堆性质；若堆为空，返回 null
-     * @returns {any|null} 堆顶元素或 null
-     */
-    pop() {
-        if (this.size === 0) {
-            return null;
-        }
-        const top = this.data[0];
-        // 把最后一个元素放到堆顶位置，然后下滤（heapifyDown）
-        this.size -= 1;
-        this.data[0] = this.data[this.size];
-        this.data[this.size] = undefined; // 可选：清除引用，利于 GC
-        this._heapifyDown(0);
-
-        // 如果 size 小于等于 capacity/4，则缩容到 capacity/2，但最低容量至少为 1
-        if (this.size > 0 && this.size <= Math.floor(this.capacity / 4)) {
-            const newCap = Math.max(Math.floor(this.capacity / 2), 1);
-            this._resize(newCap);
-        }
-        return top;
-    }
-
-    /**
-     * 返回当前堆中元素个数
-     * @returns {number}
-     */
-    getSize() {
-        return this.size;
-    }
-
-    /**
-     * 判断堆是否为空
-     * @returns {boolean} 为空返回 true，否则 false
-     */
-    isEmpty() {
-        return this.size === 0;
-    }
-
-    /**
-     * 私有方法：上滤操作，将索引 index 位置的元素不断向上移动，直到堆性质恢复
-     * @param {number} index 当前待上滤的节点索引
-     */
-    _heapifyUp(index) {
-        let current = index;
-        // 不断比较当前节点与其父节点，若当前优先级更高，则交换
-        while (current > 0) {
-            const parentIdx = Math.floor((current - 1) / 2);
-            const cmp = this.comparator(this.data[current], this.data[parentIdx]);
-            // comparator 返回值 < 0 表示 current 更优先，需要上移
-            if (cmp < 0) {
-                this._swap(current, parentIdx);
-                current = parentIdx;
-            } else {
-                break;
-            }
-        }
-    }
-
-    /**
-     * 私有方法：下滤操作，将索引 index 位置的元素不断向下移动，直到堆性质恢复
-     * @param {number} index 当前待下滤的节点索引
-     */
-    _heapifyDown(index) {
-        let current = index;
-        while (true) {
-            const leftIdx = 2 * current + 1;
-            const rightIdx = 2 * current + 2;
-            let bestIdx = current;
-
-            // 如果左孩子存在且优先级更高，则记录为候选
-            if (
-                leftIdx < this.size &&
-                this.comparator(this.data[leftIdx], this.data[bestIdx]) < 0
-            ) {
-                bestIdx = leftIdx;
-            }
-            // 如果右孩子存在且优先级更高，则更新候选
-            if (
-                rightIdx < this.size &&
-                this.comparator(this.data[rightIdx], this.data[bestIdx]) < 0
-            ) {
-                bestIdx = rightIdx;
-            }
-
-            // 如果当前节点已是最优，则不需要继续下滤
-            if (bestIdx === current) {
-                break;
-            }
-
-            // 否则交换并继续下滤
-            this._swap(current, bestIdx);
-            current = bestIdx;
-        }
-    }
-
-    /**
-     * 私有方法：交换数组中索引 i 和 j 的元素
-     * @param {number} i 索引 i
-     * @param {number} j 索引 j
-     */
-    _swap(i, j) {
-        const tmp = this.data[i];
-        this.data[i] = this.data[j];
-        this.data[j] = tmp;
-    }
-
-    /**
-     * 私有方法：调整内部数组容量，复制元素到新的数组
-     * @param {number} newCapacity 新容量
-     */
-    _resize(newCapacity) {
-        const newData = new Array(newCapacity);
-        // 只复制已有的元素（0 .. size-1）
-        for (let i = 0; i < this.size; i++) {
-            newData[i] = this.data[i];
-        }
-        this.data = newData;
-        this.capacity = newCapacity;
-    }
-}
-
 (function () {
     'use strict';
 
@@ -333,13 +171,14 @@ class Heap {
             TimeFormatTemplate: "{yyyy}-{MM}-{dd} {HH}:{mm}:{ss}.{ms}",
         }
         static TimeRender = {
-            Interval: 200,
-            IdleCallbackTimeout: 1000,   // 页面空闲时渲染时间标签，但如果等待空闲超时，则强制渲染；单位毫秒。
             TimeClassName: 'chatgpt-time-container',
-            BatchSize: 200,
-            BatchTimeout: 200,
-            RenderRetryCount: 3,
+            BatchSize: 40,
+            BatchTimeout: 6,
             BasicStyle: `
+                .chatgpt-time-container[data-timestamp-source="observed"]::before {
+                    content: "≈";
+                    margin-inline-end: .25em;
+                }
                 .chatgpt-time-container.user {
                     display:flex;
                     justify-content: flex-end;
@@ -694,35 +533,6 @@ class Heap {
             }
         }
 
-        /**
-         * isMainThreadIdleAsync：
-         *   返回一个 Promise，当浏览器下一个空闲时刻到来时 resolve，
-         *   resolve 的值是一个 boolean，表示“当前这一帧还有多少空闲时间”是否大于 0。
-         *
-         * 示例用法：
-         *    isMainThreadIdleAsync().then(isIdle => {
-         *      if (isIdle) {
-         *        // 真的有空闲，可以做低优先级工作
-         *      } else {
-         *        // 虽然在 idleCallback 里调用，但已经没有剩余空余时间了
-         *      }
-         *    });
-         */
-        static isMainThreadIdleAsync() {
-            return new Promise((resolve) => {
-                if ('requestIdleCallback' in window) {
-                    window.requestIdleCallback((deadline) => {
-                        // timeRemaining() > 0，说明本次空闲窗口还有剩余时间
-                        resolve(deadline.timeRemaining() > 0);
-                    });
-                } else {
-                    // 不支持 requestIdleCallback，就在下一个宏任务中认为“可能空闲”
-                    setTimeout(() => {
-                        resolve(true);
-                    }, 0);
-                }
-            });
-        }
     }
 
     class Logger {
@@ -776,75 +586,11 @@ class Heap {
     }
 
     class MessageBO {
-        /**
-         * 消息业务对象
-         *
-         * @param messageId 消息ID，为消息元素的data-message-id属性值
-         * @param role      角色
-         *                  system:     表示系统消息，并不属于聊天内容。    从 API 获取
-         *                  tool:       也表示系统消息。                 从 API 获取
-         *                  assistant:  表示 ChatGPT 回答的消息。        从 API 获取
-         *                  user:       表示用户输入的消息。              从 API 获取
-         *                  You:        表示用户输入的消息。              从页面实时获取
-         *                  ChatGPT:    表示 ChatGPT 回答的消息。        从页面实时获取
-         * @param timestamp 时间戳，浮点数或整数类型，单位毫秒或秒，能够自适应统一转换为秒级别的小数形式，
-         *                  例如 1714398759.26881(s)、1714398759(s)、1748617891317.3572(ms)
-         * @param message   消息内容
-         */
-        constructor(messageId, role, timestamp, message = '') {
+        constructor(messageId, role, timestamp, source = 'server') {
             this.messageId = messageId;
             this.role = role;
-            this.timestamp = this.toMilliseconds(timestamp);
-            this.message = message;
-        }
-
-        /**
-         * 将各种格式的时间戳（秒级/毫秒级，整数/小数）统一转换为毫秒级别的小数形式。
-         * 如果传入的时间戳非法，则返回当前时间的毫秒级别小数时间戳。
-         *
-         * @param {string|number} timestamp 要转换的时间戳，支持如下几种形式：
-         *   1. 1714398759.26881   （秒级别的小数）
-         *   2. 1714398759        （秒级别的整数）
-         *   3. 1748617891317.3572 （毫秒级别的小数）
-         *   4. 1748617891317      （毫秒级别的整数）
-         * @returns {number} 返回毫秒级别的小数（Number 类型），若输入无法解析则返回当前时间戳（毫秒级小数）
-         */
-        toMilliseconds(timestamp) {
-            // 将传入的 timestamp 转为数值类型
-            const t = Number(timestamp);
-            // 如果解析后不是合法数字，则返回当前时间戳（毫秒级别小数）兜底
-            if (isNaN(t)) {
-                return Date.now();
-            }
-
-            /**
-             * 判断标准：
-             *   1. 当前一般意义上的秒级 UNIX 时间戳大概在 1e9 ~ 1.7e9（2025 年左右），远小于 1e12。
-             *   2. 当前毫秒级 UNIX 时间戳大概在 1e12 ~ 1e13（2025 年左右，大约 1.7e12）。
-             *   3. 如果传入值小于 1e12，就认为它是秒级别（整数或小数），需要乘以 1000 转为毫秒。
-             *   4. 否则就直接认为它是毫秒级别（整数或小数），无需额外处理。
-             */
-            if (t < 1e10) {
-                // 秒级别，乘以 1000 后变成毫秒级别
-                return t * 1000;
-            } else {
-                // 已经是毫秒级别（整数或小数），直接返回
-                return t;
-            }
-        }
-    }
-
-    class MessageElementBO {
-        /**
-         * 消息元素业务对象
-         *
-         * @param rootEle       消息的根元素，也就是 messageEle 的父节点
-         * @param messageEle    消息元素，包含 data-message-id 属性
-         *                      例如 <div data-message-id="123456">你好</div>
-         */
-        constructor(rootEle, messageEle) {
-            this.rootEle = rootEle;
-            this.messageEle = messageEle;
+            this.timestamp = timestamp < 1e10 ? timestamp * 1000 : timestamp;
+            this.source = source;
         }
     }
 
@@ -1119,126 +865,72 @@ class Heap {
     }
 
     class MessageService extends Component {
-        static MessageSelector = '[data-message-id], [data-chatgpt-selection-message-id], [data-chatgpt-search-message-ids]';
+        static IdAttributes = ['data-message-id', 'data-chatgpt-selection-message-id', 'data-chatgpt-search-message-ids'];
+        static MessageSelector = MessageService.IdAttributes.map(name => `[${name}]`).join(', ');
+        static CacheLimit = 8192;
 
         init() {
             this.messages = new Map();
+            this.nodes = new Map();
+            this.nodeIds = new WeakMap();
         }
 
-        /** Read both the original and current ChatGPT message attributes. */
-        getMessageId(messageEle) {
-            if (!messageEle) return;
-            return messageEle.getAttribute('data-message-id') ||
-                messageEle.getAttribute('data-chatgpt-selection-message-id') ||
-                messageEle.querySelector('[data-chatgpt-selection-message-id]')?.getAttribute('data-chatgpt-selection-message-id') ||
-                (messageEle.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\s+/)[0] ||
-                undefined;
-        }
-
-        getMessageRole(messageEle, messageId = this.getMessageId(messageEle)) {
-            if (!messageEle) return;
-            const role = messageEle.getAttribute('data-message-author-role') || this.getMessage(messageId)?.role;
-            if (role) return role;
-            if (messageEle.hasAttribute('data-chatgpt-selection-message-id') ||
-                messageEle.querySelector('[data-chatgpt-selection-message-id]')) {
-                return 'assistant';
-            }
-            // File-only user messages also have this class, even without a text bubble.
-            if (messageEle.classList.contains('group/user-message') ||
-                messageEle.hasAttribute('data-user-message-bubble') ||
-                messageEle.querySelector('[data-user-message-bubble]')) {
-                return 'user';
+        indexNode(node) {
+            // A search wrapper can describe several messages. Attach only to its
+            // first ID unless an exact message element supplies a better anchor.
+            for (const [rank, name] of MessageService.IdAttributes.entries()) {
+                const value = node.getAttribute(name);
+                const id = rank === 2 ? value?.match(/\S+/)?.[0] : value;
+                if (!id) continue;
+                if (!this.nodes.has(id)) this.nodes.set(id, new Map());
+                this.nodes.get(id).set(node, rank);
+                this.nodeIds.set(node, id);
+                return id;
             }
         }
 
-        /**
-         * 解析消息元素，获取消息的所有内容。由于网页中不存在时间戳，所以时间戳使用当前时间代替。
-         * 调用该方法只需要消息元素，一般用于从页面实时监测获取到的消息。
-         *
-         * @param messageDiv    消息元素，包含 data-message-id 属性 的 div 元素
-         * @returns {MessageBO|undefined}   返回消息业务对象，如果消息元素不存在则返回 undefined
-         */
-        parseMessageDiv(messageDiv) {
-            if (!messageDiv) {
-                return;
-            }
-            const messageId = this.getMessageId(messageDiv);
-            const role = this.getMessageRole(messageDiv, messageId);
-            if (!messageId || !role) return;
-            const messageElementBO = this.getMessageElement(messageId)
-            if (!messageElementBO) {
-                return;
-            }
-            let timestamp = new Date().getTime();
-            const message = messageElementBO.messageEle.innerHTML;
-            if (!this.messages.has(messageId)) {
-                const messageBO = new MessageBO(messageId, role, timestamp, message);
-                this.addMessage(messageBO)
-            }
-            return this.messages.get(messageId);
+        unindexNode(node) {
+            const id = this.nodeIds.get(node);
+            if (id === undefined) return;
+            this.nodeIds.delete(node);
+            const candidates = this.nodes.get(id);
+            candidates.delete(node);
+            if (!candidates.size) this.nodes.delete(id);
+            return id;
         }
 
-        /**
-         * 添加消息，主要用于添加从 API 劫持到的消息列表。
-         * 调用该方法需要已知消息的所有内容，如果只知道消息元素则应该使用 parseMessageDiv 方法获取消息业务对象。
-         *
-         * @param message   消息业务对象
-         * @param force     是否强制添加，如果为 true 则强制添加，否则如果消息已经存在则不添加
-         * @returns {boolean}   返回是否添加成功
-         */
-        addMessage(message, force = false) {
-            if (this.messages.has(message.messageId) && !force) {
-                return false;
+        getMessageNode(id) {
+            let bestNode, bestRank = Infinity;
+            for (const [node, rank] of this.nodes.get(id) || []) {
+                if (rank < bestRank && node.isConnected) {
+                    bestNode = node;
+                    bestRank = rank;
+                    if (rank === 0) break;
+                }
             }
-            this.messages.set(message.messageId, message);
-            return true
+            return bestNode;
         }
 
-        /**
-         * 移除消息
-         *
-         * @param messageId 消息 ID
-         * @returns {boolean}   返回是否移除成功
-         */
-        removeMessage(messageId) {
-            return this.messages.delete(messageId)
+        getMessageRole(node, id) {
+            return node.getAttribute('data-message-author-role') || this.messages.get(id)?.role ||
+                (node.hasAttribute('data-chatgpt-selection-message-id') ? 'assistant' : undefined) ||
+                (node.classList.contains('group/user-message') || node.hasAttribute('data-user-message-bubble')
+                    ? 'user' : undefined);
         }
 
-        /**
-         * 通过消息 ID 获取消息元素业务对象
-         *
-         * @param messageId 消息 ID
-         * @returns {MessageElementBO|undefined}  返回消息元素业务对象
-         */
-        getMessageElement(messageId) {
-            if (!document.body || typeof messageId !== 'string' || !messageId) return;
-            // Prefer the assistant's inner message node to its search wrapper.
-            // Compare attribute values directly so IDs need no CSS escaping.
-            const nodes = Array.from(document.body.querySelectorAll(MessageService.MessageSelector));
-            const messageDiv = nodes.find(node => node.getAttribute('data-message-id') === messageId) ||
-                nodes.find(node => node.getAttribute('data-chatgpt-selection-message-id') === messageId) ||
-                nodes.find(node => (node.getAttribute('data-chatgpt-search-message-ids') || '').split(/\s+/).includes(messageId));
-            if (!messageDiv) {
-                return;
+        addMessage(message) {
+            const id = message.messageId;
+            const previous = this.messages.get(id);
+            if (previous?.source === 'server' && message.source === 'observed') return;
+            this.messages.delete(id);
+            this.messages.set(id, message);
+            if (this.messages.size > MessageService.CacheLimit) {
+                this.messages.delete(this.messages.keys().next().value);
             }
-            const rootDiv = messageDiv.parentElement;
-            return new MessageElementBO(rootDiv, messageDiv);
         }
 
-        /**
-         * 通过消息 ID 获取消息业务对象
-         * @param messageId
-         * @returns {any}
-         */
-        getMessage(messageId) {
-            return this.messages.get(messageId);
-        }
-
-        /**
-         * 显示所有消息信息
-         */
-        showMessages() {
-            Logger.table(Array.from(this.messages.values()));
+        getMessage(id) {
+            return this.messages.get(id);
         }
     }
 
@@ -1252,69 +944,102 @@ class Heap {
             },]
         }
 
+        static MaxHistoryBytes = 16 * 1024 * 1024;
+        static HistoryPath = /^\/backend-api\/conversations?\/[^/]+(?:\/messages)?\/?$/;
+        static TurnSelector = 'article[data-testid^="conversation-turn-"], article[data-turn-id]';
+
         init() {
-            this.totalTime = 0;
-            this.originalFetch = unsafeWindow.fetch.bind(unsafeWindow);
-            this._initMonitorFetch();
-            this._initMonitorAddedMessageNode();
-            this._initConfigPageNode();
-            this._initSharePageDataFetch();
+            if (!IsConfigPage) this._initMonitorFetch();
+            const start = () => {
+                this._setupMonitorAddedMessageNode(document.body);
+                this._initSharePageDataFetch();
+            };
+            if (document.readyState === 'loading') {
+                if (document.body) this._setupMonitorAddedMessageNode(document.body);
+                document.addEventListener('DOMContentLoaded', start, {once: true});
+            } else {
+                start();
+            }
         }
 
-        /**
-         * 初始化劫持 fetch 方法，用于监控 ChatGPT 的消息数据
-         *
-         * @private
-         */
-        _initMonitorFetch() {
-            const that = this;
-            const isConversationResponse = (url) => {
-                try {
-                    const parsedUrl = new URL(url);
-                    return (parsedUrl.hostname === 'chatgpt.com' || parsedUrl.hostname === 'chat.openai.com') &&
-                        /^\/backend-api\/conversations?\/[^/]+(?:\/messages)?\/?$/.test(parsedUrl.pathname);
-                } catch (error) {
-                    Logger.warn('无法解析 fetch 响应 URL，跳过会话数据处理：', url, error);
-                    return false;
-                }
-            };
-            unsafeWindow.fetch = (...args) => {
-                return that.originalFetch(...args)
-                    .then(response => {
-                        Logger.debug("修改 fetch 方法，监控到请求：", response.url);
-                        if (isConversationResponse(response?.url)) {
-                            try {
-                                // 克隆响应对象以便独立处理响应体
-                                const clonedResponse = response.clone();
-                                clonedResponse.json().then(data => {
-                                    try {
-                                        that._parseConversationJsonData(data);
-                                    } catch (error) {
-                                        Logger.error('解析会话数据失败:', error);
-                                    }
-                                }).catch(error => Logger.error('解析响应体失败:', error));
-                            } catch (error) {
-                                Logger.error('克隆会话响应失败:', error);
-                            }
-                        }
-                        return response;
-                    })
-            };
-        }
-
-        /**
-         * 初始化获取分享界面的消息数据
-         *
-         * @private
-         */
-        _initSharePageDataFetch() {
-            const __NEXT_DATA__ = document.querySelector("#__NEXT_DATA__")
-            if (!__NEXT_DATA__) return;
-            const jsonData = JSON.parse(__NEXT_DATA__.text);
+        _isHistoryURL(url) {
+            if (typeof url !== 'string' || !url.includes('backend-api/conversation')) return false;
             try {
-                this._parseConversationJsonData(jsonData.props.pageProps.serverResponse.data)
-            } catch (e) {
-                Logger.error('解析分享页面数据失败：', e)
+                const parsed = new URL(url, document.baseURI);
+                return parsed.origin === location.origin && MonitorService.HistoryPath.test(parsed.pathname);
+            } catch (_) {
+                return false;
+            }
+        }
+
+        _isHistoryRequest(input, init) {
+            const url = typeof input === 'string' ? input : input?.url ?? input?.href;
+            if (!this._isHistoryURL(url)) return false;
+            const method = init?.method ?? input?.method ?? 'GET';
+            return typeof method === 'string' && method.toUpperCase() === 'GET';
+        }
+
+        _initMonitorFetch() {
+            const monitor = this;
+            unsafeWindow.fetch = new Proxy(unsafeWindow.fetch, {
+                apply(fetch, receiver, args) {
+                    const result = Reflect.apply(fetch, receiver, args);
+                    try {
+                        if (monitor._isHistoryRequest(args[0], args[1])) {
+                            // Register before the caller consumes the body. Return the
+                            // original promise so other wrappers retain its identity.
+                            result.then(response => monitor._readHistoryResponse(response), () => {});
+                        }
+                    } catch (_) {
+                        // Request inspection must never change the caller's result.
+                    }
+                    return result;
+                }
+            });
+        }
+
+        async _readHistoryResponse(response) {
+            let reader;
+            try {
+                if (!response.ok || response.bodyUsed || !response.body ||
+                    !this._isHistoryURL(response.url)) return;
+                const type = response.headers.get('content-type');
+                if (type && !/^application\/(?:[\w.+-]+\+)?json(?:\s*;|\s*$)/i.test(type)) return;
+                const limit = MonitorService.MaxHistoryBytes;
+                if (Number(response.headers.get('content-length')) > limit) return;
+
+                reader = response.clone().body.getReader();
+                const decoder = new TextDecoder();
+                let size = 0;
+                let json = '';
+                while (true) {
+                    const {done, value} = await reader.read();
+                    if (done) break;
+                    size += value.byteLength;
+                    if (size > limit) {
+                        // A tee branch can wait for the other branch to finish.
+                        void reader.cancel().catch(() => {});
+                        Logger.debug('Conversation history exceeds the timestamp reader limit.');
+                        return;
+                    }
+                    json += decoder.decode(value, {stream: true});
+                }
+                this._parseConversationJsonData(JSON.parse(json + decoder.decode()));
+            } catch (error) {
+                Logger.debug('Conversation timestamps could not be read:', error?.name);
+            } finally {
+                reader?.releaseLock();
+            }
+        }
+
+        _initSharePageDataFetch() {
+            if (!/^\/share\//.test(location.pathname)) return;
+            const json = document.getElementById('__NEXT_DATA__')?.textContent;
+            if (!json || json.length > MonitorService.MaxHistoryBytes) return;
+            try {
+                this._parseConversationJsonData(JSON.parse(json)?.props?.pageProps?.serverResponse?.data);
+            } catch (error) {
+                Logger.debug('Shared conversation timestamps could not be read:', error?.name);
             }
         }
 
@@ -1325,128 +1050,117 @@ class Heap {
          * @private
          */
         _parseConversationJsonData(obj) {
-            Logger.debug('解析从 API 获取到的消息数据：', obj);
-            let messages;
+            if (obj?.type === 'conversation_detail_metadata') return;
+
+            let entries, isMapping = false;
             if (Array.isArray(obj?.messages)) {
-                messages = obj.messages;
-            } else if (obj?.mapping && typeof obj.mapping === 'object') {
-                messages = Object.values(obj.mapping).map(entry => entry?.message);
+                entries = obj.messages;
+            } else if (obj?.mapping && typeof obj.mapping === 'object' && !Array.isArray(obj.mapping)) {
+                entries = Object.values(obj.mapping);
+                isMapping = true;
             } else {
-                Logger.warn('会话数据不包含 messages 或 mapping，跳过处理：', obj);
+                Logger.debug('Conversation response has no message history.');
                 return;
             }
 
-            const messageIds = [];
-            for (const message of messages) {
-                const messageId = message?.id;
+            const mounted = [];
+            for (const entry of entries) {
+                const message = isMapping ? entry?.message : entry;
+                const id = message?.id;
                 const role = message?.author?.role;
-                const createTime = message?.create_time;
-                if (typeof messageId !== 'string' || !messageId || typeof role !== 'string' ||
-                    createTime === null || createTime === undefined || !Number.isFinite(Number(createTime))) {
-                    Logger.debug('跳过格式不完整的会话消息：', message);
-                    continue;
-                }
-                const messageBO = new MessageBO(messageId, role, createTime);
-                messageIds.push(messageId);
-                this.messageService.addMessage(messageBO, true);
+                const rawTime = message?.create_time;
+                if (typeof id !== 'string' || !id || typeof role !== 'string' ||
+                    (typeof rawTime !== 'number' && (typeof rawTime !== 'string' || !rawTime.trim()))) continue;
+                const time = Number(rawTime);
+                if (!Number.isFinite(time) || time <= 0 || time > 8.64e15) continue;
+                this.messageService.addMessage(new MessageBO(id, role, time));
+                if (this.messageService.nodes.has(id)) mounted.push(id);
             }
-            this.timeRendererService.addMessageArrayToBeRendered(messageIds.reverse())
-            this.messageService.showMessages()
+            this.timeRendererService.addMessageArrayToBeRendered(mounted.reverse());
         }
 
-        /**
-         * 初始化监控节点变化，用于监控在使用 ChatGPT 期间实时输入的消息。
-         * 每隔 500ms 检查一次 main 节点是否存在，如果存在则开始监控节点变化。
-         * @private
-         */
-        _initMonitorAddedMessageNode() {
-            const interval = setInterval(() => {
-                const mainElement = document.body;
-                if (mainElement) {
-                    this._setupMonitorAddedMessageNode(mainElement);
-                    clearInterval(interval); // 清除定时器，停止进一步检查
-                }
-            }, 500);
-        }
-
-        /**
-         * 设置监控节点变化，用于监控在使用 ChatGPT 期间实时输入的消息。
-         * @param supervisedNode    监控在此节点下的节点变化，确保新消息的节点在此节点下
-         * @private
-         */
-        _setupMonitorAddedMessageNode(supervisedNode) {
-            const that = this;
-            const addMessageDiv = (messageDiv) => {
-                if (messageDiv !== null) {
-                    const messageBO = that.messageService.parseMessageDiv(messageDiv);
-                    if (messageBO) {
-                        that.timeRendererService.addMessageToBeRendered(messageBO.messageId);
-                        that.messageService.showMessages()
-                    }
-                }
-            }
-            const callback = function (mutationsList, observer) {
-                const start = performance.now();
-                for (const mutation of mutationsList) {
-                    if (mutation.type === 'childList') {
-                        for (let node of mutation.addedNodes) {
-                            if (node.nodeType === Node.ELEMENT_NODE) {
-                                const messageDivs = node.querySelectorAll(MessageService.MessageSelector);
-                                Logger.debug('监控到多个消息节点被添加：', messageDivs);
-                                for (let messageDiv of messageDivs) {
-                                    addMessageDiv(messageDiv)
-                                }
-                                if (node.matches(MessageService.MessageSelector)) {
-                                    addMessageDiv(node)
-                                }
-                            }
-                        }
-                    } else if (mutation.type === 'attributes') {
-                        addMessageDiv(mutation.target)
-                    }
-                }
-                const end = performance.now();
-                that.totalTime += (end - start);
+        _setupMonitorAddedMessageNode(root) {
+            if (!root || this.messageObserver) return;
+            const messages = this.messageService;
+            const renderer = this.timeRendererService;
+            const collect = (node, output) => {
+                if (node.nodeType !== Node.ELEMENT_NODE ||
+                    node.classList.contains(SystemConfig.TimeRender.TimeClassName)) return;
+                if (messages.nodeIds.has(node) || node.matches(MessageService.MessageSelector)) output.add(node);
+                for (const descendant of node.querySelectorAll(MessageService.MessageSelector)) output.add(descendant);
             };
-            const observer = new MutationObserver(callback);
-            observer.observe(supervisedNode, {
+            this.messageObserver = new MutationObserver(records => {
+                const removed = new Set();
+                const changed = new Set();
+                for (const record of records) {
+                    if (record.type === 'attributes') {
+                        changed.add(record.target);
+                        continue;
+                    }
+                    for (const node of record.removedNodes) collect(node, removed);
+                    for (const node of record.addedNodes) collect(node, changed);
+                }
+                for (const node of removed) {
+                    renderer.removeTag(node);
+                    renderer.addMessageToBeRendered(messages.unindexNode(node));
+                }
+
+                // Historical mounts may happen long after startup. Only use the
+                // clock for new tail turns while the composer shows generation.
+                const turns = changed.size && !IsConfigPage &&
+                    root.querySelector('[data-testid="stop-button"]')
+                    ? root.querySelectorAll(MonitorService.TurnSelector) : [];
+                const tail = turns[turns.length - 1];
+                const previous = turns[turns.length - 2];
+                for (const node of changed) {
+                    const oldId = messages.unindexNode(node);
+                    const id = root.contains(node) ? this._indexMessageNode(node) : undefined;
+                    if (oldId !== id) {
+                        renderer.removeTag(node);
+                        renderer.addMessageToBeRendered(oldId);
+                    }
+                    if (!id) continue;
+                    if (!messages.getMessage(id) && oldId !== id && tail) {
+                        const turn = node.closest(MonitorService.TurnSelector);
+                        const role = messages.getMessageRole(node, id);
+                        if ((role === 'user' || role === 'assistant') &&
+                            (turn === tail || (role === 'user' && turn === previous &&
+                                tail.getAttribute('data-turn') === 'assistant'))) {
+                            messages.addMessage(new MessageBO(id, role, Date.now(), 'observed'));
+                        }
+                    }
+                    renderer.addMessageToBeRendered(id);
+                }
+            });
+            this.messageObserver.observe(root, {
                 childList: true,
                 subtree: true,
                 attributes: true,
-                attributeFilter: ["data-message-id", "data-message-author-role", "data-chatgpt-selection-message-id", "data-chatgpt-search-message-ids"]
+                attributeFilter: [...MessageService.IdAttributes, 'data-message-author-role']
             });
-            this.disconnectObserver = () => observer.disconnect();
-            // MutationObserver only sees future changes. Include messages that
-            // mounted before the observer, as well as future virtualized remounts.
-            for (const messageDiv of supervisedNode.querySelectorAll(MessageService.MessageSelector)) {
-                addMessageDiv(messageDiv);
+            for (const node of root.querySelectorAll(MessageService.MessageSelector)) {
+                renderer.addMessageToBeRendered(this._indexMessageNode(node));
             }
         }
 
-        /**
-         * 初始化配置页面节点，以便显示配置页面的时间渲染效果
-         * @private
-         */
-        _initConfigPageNode() {
-            if (IsConfigPage) {
-                const messageIds = []
-                const messageDivs = document.querySelectorAll('div[data-message-id]');
-                for (let messageDiv of messageDivs) {
-                    const dataMessageId = messageDiv.getAttribute('data-message-id');
-                    const timestamp = parseInt(messageDiv.getAttribute('data-chatgpt-with-date-demo-timestamp'))
-                    const messageBO = new MessageBO(dataMessageId, 'ConfigDemo', timestamp)
-                    messageIds.push(dataMessageId)
-                    this.messageService.addMessage(messageBO, true)
+        _indexMessageNode(node) {
+            const id = this.messageService.indexNode(node);
+            if (IsConfigPage && id && !this.messageService.getMessage(id)) {
+                const rawTime = node.getAttribute('data-chatgpt-with-date-demo-timestamp');
+                const timestamp = Number(rawTime);
+                if (rawTime && Number.isFinite(timestamp)) {
+                    this.messageService.addMessage(new MessageBO(id, 'ConfigDemo', timestamp, 'demo'));
                 }
-                this.timeRendererService.addMessageArrayToBeRendered(messageIds)
             }
+            return id;
         }
 
         /**
          * 断开监控节点变化的观察者
          */
         disconnectObserver() {
-            Logger.debug("尚未绑定监控节点变化的观察者。")
+            this.messageObserver?.disconnect();
+            this.messageObserver = null;
         };
     }
 
@@ -1469,10 +1183,11 @@ class Heap {
         }
 
         init() {
-            this.messageToBeRenderedHeap = new Heap((lhs, rhs) => rhs.timestamp - lhs.timestamp);
-            this.messageCountOfFailedToRender = new Map()
-            this._setStyleAndJavaScript()
-            this._initRender()
+            this.pending = new Set();
+            this.tags = new WeakMap();
+            this.frame = null;
+            this.formatRevision = 0;
+            this._setStyleAndJavaScript();
         }
 
         /**
@@ -1491,128 +1206,93 @@ class Heap {
             }
         }
 
-        /**
-         * 添加消息 ID 到待渲染队列
-         * @param messageId 消息 ID
-         */
-        addMessageToBeRendered(messageId) {
-            if (typeof messageId !== 'string') {
-                return
-            }
-            this.messageToBeRenderedHeap.push(this.messageService.getMessage(messageId))
-            Logger.debug(`添加ID ${messageId} 到待渲染队列，当前队列大小 ${this.messageToBeRenderedHeap.getSize()}`)
+        addMessageToBeRendered(id) {
+            if (!this.messageService.nodes.has(id) || !this.messageService.getMessage(id)) return;
+            this.pending.add(id);
+            this._scheduleRender();
         }
 
-        /**
-         * 添加消息 ID 到待渲染队列
-         * @param messageIdArray 消息 ID数组
-         */
-        addMessageArrayToBeRendered(messageIdArray) {
-            if (!messageIdArray || !(messageIdArray instanceof Array)) {
-                return
-            }
-            for (let messageId of messageIdArray) {
-                this.addMessageToBeRendered(messageId)
-            }
+        addMessageArrayToBeRendered(ids) {
+            for (const id of ids) this.addMessageToBeRendered(id);
         }
 
-        /**
-         * 初始化渲染时间的定时器，每隔 SystemConfig.TimeRender.Interval 毫秒处理一次待渲染队列
-         * 1. 备份待渲染队列
-         * 2. 清空待渲染队列
-         * 3. 遍历备份的队列，逐个渲染
-         * 3.1 如果渲染失败则重新加入待渲染队列，失败次数加一
-         * 3.2 如果渲染成功，清空失败次数
-         * 4. 重复 1-3 步骤
-         * 5. 如果失败次数超过 SystemConfig.TimeRender.RenderRetryCount 则不再尝试渲染，即不再加入待渲染队列。同时清空失败次数。
-         *
-         * @private
-         */
-        _initRender() {
-            const that = this
-
-            async function processTimeRender() {
-                const start = new Date().getTime();
-                let completeCount = 0;
-                let totalCount = that.messageToBeRenderedHeap.getSize()
-                for (let i = 0; i < SystemConfig.TimeRender.BatchSize; ++i) {
-                    const isIdle = await Utils.isMainThreadIdleAsync();
-                    if (!isIdle) {
-                        Logger.debug(`当前主线程忙碌，结束本次渲染。`)
-                        break;
+        _scheduleRender() {
+            if (this.frame !== null || !this.pending.size) return;
+            this.frame = requestAnimationFrame(() => {
+                const start = performance.now();
+                let count = 0;
+                for (const id of this.pending) {
+                    this.pending.delete(id);
+                    try {
+                        this._renderTime(id);
+                    } catch (error) {
+                        Logger.error('Timestamp rendering failed:', error?.name);
                     }
-                    if (new Date().getTime() - start > SystemConfig.TimeRender.BatchTimeout) {
-                        Logger.debug(`本批次渲染超时，将继续下一批次渲染。`)
-                        break;
-                    }
-                    if (that.messageToBeRenderedHeap.isEmpty()) {
-                        Logger.debug(`待渲染队列为空，结束本批次渲染。`)
-                        break;
-                    }
-                    const messageBo = that.messageToBeRenderedHeap.pop();
-                    const messageId = messageBo.messageId;
-                    const result = await that._renderTime(messageId)
-                    if (!result) {
-                        let countOfFailed = that.messageCountOfFailedToRender.get(messageId)
-                        if (countOfFailed && countOfFailed >= SystemConfig.TimeRender.RenderRetryCount) {
-                            Logger.debug(`ID ${messageId} 渲染失败次数超过 ${SystemConfig.TimeRender.RenderRetryCount} 次，将不再尝试。`)
-                            that.messageCountOfFailedToRender.delete(messageId)
-                        } else {
-                            that.messageToBeRenderedHeap.push(messageBo);
-                            if (countOfFailed) {
-                                that.messageCountOfFailedToRender.set(messageId, countOfFailed + 1)
-                            } else {
-                                that.messageCountOfFailedToRender.set(messageId, 1)
-                            }
-                        }
-                    } else {
-                        completeCount++
-                        that.messageCountOfFailedToRender.delete(messageId)
-                    }
-                    Logger.debug(`ID ${messageId} 渲染${result ? '成功' : '失败'}，本批次渲染进度 ${completeCount}/${SystemConfig.TimeRender.BatchSize}，该消息渲染耗时 ${new Date().getTime() - start}ms`)
+                    if (++count >= SystemConfig.TimeRender.BatchSize ||
+                        performance.now() - start >= SystemConfig.TimeRender.BatchTimeout) break;
                 }
-                if (totalCount > 0) {
-                    Logger.debug(`本批次渲染成功率 ${completeCount}/${SystemConfig.TimeRender.BatchSize}，本批次渲染耗时 ${new Date().getTime() - start}ms`)
-                }
-                setTimeout(processTimeRender, SystemConfig.TimeRender.Interval);
-            }
-
-            processTimeRender().then(r => Logger.debug('初始化渲染时间定时器完成'))
+                this.frame = null;
+                this._scheduleRender();
+            });
         }
 
-        /**
-         * 将时间渲染到目标位置，如果检测到目标位置已经存在时间元素则更新时间，否则创建时间元素并插入到目标位置。
-         *
-         * @param messageId     消息 ID
-         * @returns {Promise}   返回是否渲染成功的 Promise 对象
-         * @private
-         */
-        async _renderTime(messageId) {
-            try {
-                const messageElementBo = this.messageService.getMessageElement(messageId);
-                const messageBo = this.messageService.getMessage(messageId);
-                if (!messageElementBo || !messageBo || !messageElementBo.rootEle) {
-                    return false;
-                }
-                const messageEle = messageElementBo.messageEle;
-                const timeElement = messageEle.previousElementSibling;
-                const role = this.messageService.getMessageRole(messageEle, messageId) || messageBo.role;
-                const element = this._createTimeElement(messageBo.timestamp, role);
-                // Keep one tag beside its message, including when a virtualized
-                // node is reused for another ID. Do not remove a nested tag.
-                if (timeElement?.classList.contains(SystemConfig.TimeRender.TimeClassName)) {
-                    timeElement.remove();
-                }
-                this.hookService.invokeHook('beforeCreateTimeTag', messageId, element.timeTagContainer)
-                messageEle.insertAdjacentHTML('beforebegin', element.timeTagContainer);
-                const timeTag = messageEle.previousElementSibling;
-                timeTag.setAttribute('data-chatgpt-with-date-message-id', messageId);
-                this.hookService.invokeHook('afterCreateTimeTag', messageId, timeTag);
-                return true;
-            } catch (error) {
-                Logger.error('渲染消息时间失败：', error);
-                return false;
+        removeTag(node) {
+            this.tags.get(node)?.tag.remove();
+            this.tags.delete(node);
+        }
+
+        _renderTime(id) {
+            const messages = this.messageService;
+            const node = messages.getMessageNode(id);
+            const message = messages.getMessage(id);
+            if (!node || !message) return;
+
+            for (const candidate of messages.nodes.get(id).keys()) {
+                if (candidate !== node) this.removeTag(candidate);
             }
+
+            const role = messages.getMessageRole(node, id) || message.role;
+            const cssRole = /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(role) ? role : '';
+            let record = this.tags.get(node);
+            if (record?.tag !== node.previousElementSibling || record?.id !== id) {
+                this.removeTag(node);
+                const previous = node.previousElementSibling;
+                if (previous?.classList.contains(SystemConfig.TimeRender.TimeClassName)) previous.remove();
+                record = undefined;
+            }
+            if (record?.timestamp === message.timestamp && record.role === cssRole &&
+                record.source === message.source && record.revision === this.formatRevision) return;
+
+            const {timeTagContainer, timeTagFormated} = this._createTimeElement(message.timestamp, cssRole);
+            const html = String(timeTagFormated ?? '');
+            const advanced = this.userConfig.timeRender.advanced.enable;
+            const changedContent = record?.html !== html;
+            const recreate = !record || (advanced && (changedContent || record.revision !== this.formatRevision));
+            let tag = record?.tag;
+
+            if (recreate) {
+                this.hookService.invokeHook('beforeCreateTimeTag', id, timeTagContainer);
+                this.removeTag(node);
+                node.insertAdjacentHTML('beforebegin', timeTagContainer);
+                tag = node.previousElementSibling;
+                if (!tag?.classList.contains(SystemConfig.TimeRender.TimeClassName)) return;
+                tag.setAttribute('data-chatgpt-with-date-message-id', id);
+            } else if (changedContent) {
+                tag.innerHTML = html;
+            }
+            if (record?.role !== cssRole) {
+                tag.className = `${SystemConfig.TimeRender.TimeClassName} ${cssRole}`.trim();
+            }
+            tag.setAttribute('data-timestamp-source', message.source);
+            if (message.source === 'observed') {
+                tag.title = this.userConfig.i18n === 'zh'
+                    ? '估计时间（首次观察到此消息）' : 'Estimated time (first observed in this tab)';
+            } else if (record?.source === 'observed') {
+                tag.removeAttribute('title');
+            }
+            this.tags.set(node, {id, tag, html, role: cssRole, revision: this.formatRevision,
+                timestamp: message.timestamp, source: message.source});
+            if (recreate || changedContent) this.hookService.invokeHook('afterCreateTimeTag', id, tag);
         }
 
         /**
@@ -1635,24 +1315,10 @@ class Heap {
             };
         }
 
-        /**
-         * 清除所有时间元素
-         * @private
-         */
-        _cleanAllTimeElements() {
-            const timeElements = document.body.querySelectorAll(`.${SystemConfig.TimeRender.TimeClassName}`);
-            timeElements.forEach(ele => {
-                ele.remove()
-            })
-        }
-
-        /**
-         * 重新渲染时间元素，强制拉取所有消息 ID 重新渲染
-         */
         reRender() {
-            this._setStyleAndJavaScript()
-            this._cleanAllTimeElements()
-            this.addMessageArrayToBeRendered(Array.from(this.messageService.messages.keys()))
+            this._setStyleAndJavaScript();
+            this.formatRevision++;
+            this.addMessageArrayToBeRendered(this.messageService.nodes.keys());
         }
     }
 
@@ -2096,7 +1762,7 @@ class Heap {
 
         /**
          * 初始化 Vue 与 Naive UI 脚本。无法使用 <script src="https://xxx"> 的方式插入，因为 ChatGPT 有 CSP 限制。
-         * 采用 GM_xmlhttpRequest 的方式获取 Vue 与 Naive UI 的脚本内容，然后插入 <script>脚本内容</script> 到页面中。
+         * 通过 GM_addElement 加载配置页面所需的外部资源。
          *
          * @returns {Promise}
          * @private
